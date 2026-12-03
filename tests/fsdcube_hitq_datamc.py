@@ -313,9 +313,12 @@ def main():
     ap.add_argument("--drift-slices", action="store_true",
                     help="ALSO make reference-style drift-time-sliced panels (one panel per drift-time "
                          "window) of the data/MC hit-Q (split by pixel multiplicity) and pixel "
-                         "multiplicity, under <outdir>/drift/. Each panel is area-normalized (%%) so it "
-                         "is a SHAPE comparison per drift slice -- shows WHERE in drift the multi-hit "
-                         "data/MC difference lives (diffusion + attenuation both scale with drift).")
+                         "multiplicity, ONE set per --norm scheme under <outdir>/<scheme>/drift/. The "
+                         "scheme sets the per-dataset normalization exactly as the main plots: density = "
+                         "area-normalized shape per panel; single = entries / single-hit pixel; shower = "
+                         "entries / shower (the last two put every panel on a COMMON scale, so the real "
+                         "drift-time falloff of entries shows). Panels in a figure share ONE y-axis range. "
+                         "Shows WHERE in drift the multi-hit data/MC difference lives.")
     ap.add_argument("--drift-edges-us", type=float, nargs="+", default=None,
                     help="drift-time slice edges in us for --drift-slices (default 0 50 100 ... 500).")
     ap.add_argument("--drift-tick-us", type=float, default=0.1,
@@ -640,8 +643,12 @@ def main():
     # rate imbalance varies strongly with drift). Per-hit quantities (hit Q by multiplicity class) use the
     # hit's own t_drift (tup[9]); pixel multiplicity uses the pixel's MEAN hit t_drift (tup[10]). No grid
     # overlay (the ti_mult_grid carries no drift time). Written under <outdir>/drift/.
-    def emit_drift_sliced(edges_us):
-        sdir = os.path.join(args.outdir, "drift"); os.makedirs(sdir, exist_ok=True)
+    def emit_drift_sliced(edges_us, scheme):
+        # ONE drift set per --norm scheme, under <outdir>/<scheme>/drift/, weighted EXACTLY like the main
+        # plots (weight(): density = area-1 per panel; single = /#single-hit pixels; shower = /#showers --
+        # single/shower are per-DATASET scalars, so panels keep a common scale and the drift-time falloff
+        # of entries is visible). All panels in a figure share ONE y-range (sharey) for easy comparison.
+        sdir = os.path.join(args.outdir, scheme, "drift"); os.makedirs(sdir, exist_ok=True)
         tus = max(float(args.drift_tick_us), 1e-9)
         npan = len(edges_us) - 1
         ncol = min(5, npan); nrow = int(np.ceil(npan / ncol))
@@ -651,7 +658,7 @@ def main():
 
         def grid_fig(fname, suptitle, xlabel, ylabel, draw):
             fig, axes = plt.subplots(nrow, ncol, figsize=(3.3 * ncol, 3.0 * nrow),
-                                     squeeze=False, sharex=True, sharey=False)
+                                     squeeze=False, sharex=True, sharey=True)
             axf = axes.ravel()
             for p in range(npan):
                 lo, hi = edges_us[p] / tus, edges_us[p + 1] / tus          # us -> ticks
@@ -660,7 +667,7 @@ def main():
                 axf[p].grid(alpha=.4, color=GRID_COLOR, lw=0.5); axf[p].legend(fontsize=6)
             for p in range(npan, nrow * ncol):
                 axf[p].axis("off")
-            fig.suptitle(suptitle)
+            fig.suptitle(f"{suptitle}  [{NOTE[scheme]}]")
             fig.supxlabel(xlabel); fig.supylabel(ylabel)
             fig.tight_layout(); fig.savefig(f"{sdir}/{fname}", dpi=120); plt.close(fig)
             print(f"wrote {sdir}/{fname}")
@@ -676,12 +683,12 @@ def main():
                         if not m.any():
                             ax.plot([], [], ls=ls, color=col, label=f"{name}: N=0"); continue
                         ctr, h = counts(q[m]); tot = h.sum()
-                        ax.step(ctr, 100.0 * h / tot, where="mid", ls=ls, color=col, lw=1.4,
+                        ax.step(ctr, h * weight(scheme, tup, tot), where="mid", ls=ls, color=col, lw=1.4,
                                 label=f"{name}: N={int(tot):,}")
                     ax.set_xlim(QMIN, QMAX)
                 grid_fig(f"drift_hitq_{slug}_prc{prc}.png",
                          f"prc{prc}: hit Q by drift time -- {mtitle}",
-                         "hit Q [ke$^-$]", "hits per bin [%]", draw)
+                         "hit Q [ke$^-$]", YLAB[scheme], draw)
 
             def draw_m(ax, lo, hi):
                 for lbl, col, ls, tup in ser:
@@ -691,12 +698,12 @@ def main():
                     if not msk.any():
                         ax.plot([], [], ls=ls, color=col, label=f"{name}: N=0"); continue
                     hh, _ = np.histogram(mm[msk], bins=mbins); hh = hh.astype(float); tot = hh.sum()
-                    ax.step(mctr, 100.0 * hh / tot, where="mid", ls=ls, color=col, lw=1.4,
+                    ax.step(mctr, hh * weight(scheme, tup, tot), where="mid", ls=ls, color=col, lw=1.4,
                             label=f"{name}: N={int(tot):,}")
                 ax.set_xlim(0.5, NM + 0.5)
             grid_fig(f"drift_pixmult_prc{prc}.png",
                      f"prc{prc}: pixel hit multiplicity by drift time",
-                     "pixel hit multiplicity", "fired pixels per bin [%]", draw_m)
+                     "pixel hit multiplicity", YLAB[scheme], draw_m)
 
     # ---- per-pixel-threshold bins (optional): 1-ke- windows centered on the scan values + under/over.
     # `sub` masks a dataset tuple to the pixels whose OWN threshold falls in [lo,hi): per-hit arrays
@@ -759,7 +766,8 @@ def main():
                  else list(np.arange(0.0, 500.1, 50.0)))
         print(f"\ndrift-time slices (us): {[f'{e:.0f}' for e in edges]}  "
               f"(tick={args.drift_tick_us} us)")
-        emit_drift_sliced(edges)
+        for scheme in args.norm:
+            emit_drift_sliced(edges, scheme)
 
 
 if __name__ == "__main__":
