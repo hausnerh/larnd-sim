@@ -96,7 +96,15 @@ def load_basis(path, observable="single", prc=None, prc_step_us=6.4, reset_per_p
         q = np.asarray(g["node_q"][i], float) / 1000.0
         n = np.asarray(g["node_n"][i], np.int16)
         phq = np.asarray(g["node_phq"][i], float) / 1000.0
-        x = q[n == 1] if observable == "single" else phq
+        phn = np.asarray(g["node_phn"][i], np.int16)      # each per-hit charge's pixel multiplicity
+        if observable == "single":
+            x = q[n == 1]                                 # single-hit pixel's one hit == its pixel total
+        elif observable == "two":
+            x = phq[phn == 2]                             # per-hit Q on two-hit pixels
+        elif observable == "multi":
+            x = phq[phn >= 2]                             # per-hit Q on multi-hit pixels
+        else:
+            x = phq                                       # 'hit' = every hit's Q
         F.append(density(x)); Y.append(x.size / nsh)
     return np.array(Ts) / 1000.0, np.vstack(F), np.array(Y), base_T, use_rst
 
@@ -265,9 +273,16 @@ def fit_stats(T, Tf, Ff, d, w, vals, thr_lo, thr_hi):
 # not just one. For now --observable defaults to a single population; passing several opts them all in.
 # ---------------------------------------------------------------------------
 def _obs_select(q, n, observable):
-    """the hit-charge sample for one observable: 'single' = single-hit-pixel Q (n==1), 'hit' = all hits.
-    New populations (two-hit n==2, ...) slot in here and everything downstream follows."""
-    return q[n == 1] if observable == "single" else q
+    """the hit-charge sample for one observable, sliced by each hit's pixel multiplicity n:
+    'single' = single-hit-pixel Q (n==1), 'two' = two-hit (n==2), 'multi' = multi-hit (n>=2),
+    'hit' = all hits. New populations slot in here and everything downstream follows."""
+    if observable == "single":
+        return q[n == 1]
+    if observable == "two":
+        return q[n == 2]
+    if observable == "multi":
+        return q[n >= 2]
+    return q
 
 
 def data_densities_from_flow(args, prc, observables):
@@ -555,9 +570,10 @@ def main():
     ap.add_argument("--grid", nargs="+", required=True,
                     help="ti_mult_grid.npz basis per prc: 'prc=path' tokens or bare paths aligned with --prc")
     ap.add_argument("--prc", type=int, nargs="+", default=[2, 16])
-    ap.add_argument("--observable", choices=["single", "hit"], nargs="+", default=["single"],
-                    help="which Q population(s) to fit: single = single-hit-pixel Q (default, sharpest "
-                         "turn-on); hit = every hit's Q. Passing SEVERAL opts the whole suite into the "
+    ap.add_argument("--observable", choices=["single", "two", "multi", "hit"], nargs="+", default=["single"],
+                    help="which Q population(s) to fit: single = single-hit-pixel Q (n==1, sharpest "
+                         "turn-on); two = two-hit (n==2); multi = multi-hit (n>=2); hit = every hit's Q. "
+                         "Passing SEVERAL opts the whole suite into the "
                          "JOINT fit (one shared w(T) across all prc x observable spectra); the first is "
                          "the 'primary' used for the per-prc 2-panel plots and the legacy npz keys.")
     ap.add_argument("--reset-per-prc", action="store_true",

@@ -126,7 +126,10 @@ def accumulate_q(files, adc_min, adc_max, max_events=None, verbose=True,
                  thr_dense=None, thr_default=5.0, t_field="t_drift"):
     """Loop FLOW files/events with plain h5py (follow the charge/events -> calib_prompt_hits
     references), apply the ADC event cut, and return
-    (q, n, m, qlast, nev, thr_hit, thr_pix, dt, dt_thr):
+    (q, n, m, qlast, nev, thr_hit, thr_pix, dt, dt_thr, t_hit, t_pix):
+    t_hit (index 9, aligned 1:1 with q/n) is each HIT's drift time (t_field units); t_pix (index 10,
+    aligned 1:1 with m/qlast) is each fired PIXEL's MEAN hit drift time -- the lever for drift-time
+    slicing (--drift-slices). Both in the same units as --dt-field (t_drift ticks by default).
     q and n are PER-HIT (hit charge ke-, and the hit-multiplicity of that hit's pixel within its
     event, so any Q population is a slice -- n==1 single-hit, n==2 two-hit, all hits, ...); m and
     qlast are PER-PIXEL (one entry per fired pixel) -- m = how many hits that pixel saw, qlast = the
@@ -152,6 +155,7 @@ def accumulate_q(files, adc_min, adc_max, max_events=None, verbose=True,
     qacc, nacc, macc, lacc = [], [], [], []   # per-hit Q, per-hit mult, per-pixel mult, per-pixel last-hit Q
     thacc, tpacc = [], []                      # per-hit threshold, per-pixel threshold (ke-)
     dtacc, dtthacc = [], []                     # per-pair Δt-between-hits, and that pair's pixel threshold
+    tdacc, tpdacc = [], []                      # per-hit drift time, per-pixel MEAN drift time (t_field units)
     do_thr = thr_dense is not None
     nev = 0                                    # # selected showers (events with hits) -> per-shower norm
     for fi, path in enumerate(files):
@@ -189,6 +193,9 @@ def accumulate_q(files, adc_min, adc_max, max_events=None, verbose=True,
                     qacc.append(q)
                     nacc.append(counts[inv].astype(np.int16))    # each HIT's pixel multiplicity
                     macc.append(counts.astype(np.int16))         # each PIXEL's multiplicity (one entry/pixel)
+                    tdacc.append(t)                              # each HIT's drift time (t_field units)
+                    # each PIXEL's MEAN hit drift time, in np.unique(pid) order (aligns with macc/lacc)
+                    tpdacc.append(np.bincount(inv, weights=t, minlength=uniq.size) / counts)
                     # charge of each pixel's LAST hit = the hit with the largest drift time in this event
                     o = np.lexsort((t, pid)); pid_s, q_s, t_s = pid[o], q[o], t[o]   # sort by pixel, then time
                     last = np.ones(pid_s.size, bool); last[:-1] = pid_s[:-1] != pid_s[1:]
@@ -215,7 +222,7 @@ def accumulate_q(files, adc_min, adc_max, max_events=None, verbose=True,
                   f"all={sum(a.size for a in qacc)}", flush=True)
     cat = lambda L, dt=float: np.concatenate(L) if L else np.zeros(0, dt)
     return (cat(qacc), cat(nacc, np.int16), cat(macc, np.int16), cat(lacc), nev,
-            cat(thacc), cat(tpacc), cat(dtacc), cat(dtthacc))
+            cat(thacc), cat(tpacc), cat(dtacc), cat(dtthacc), cat(tdacc), cat(tpdacc))
 
 
 def sim_files(sim_base, prc, r, var=""):
@@ -303,6 +310,17 @@ def main():
     ap.add_argument("--thr-centers", type=float, nargs="+", default=None,
                     help="bin centers (ke-) for --thr-bins (default: the --grid threshold-scan values, "
                          "else 2.5 3.75 5.0 6.25 7.5)")
+    ap.add_argument("--drift-slices", action="store_true",
+                    help="ALSO make reference-style drift-time-sliced panels (one panel per drift-time "
+                         "window) of the data/MC hit-Q (split by pixel multiplicity) and pixel "
+                         "multiplicity, under <outdir>/drift/. Each panel is area-normalized (%%) so it "
+                         "is a SHAPE comparison per drift slice -- shows WHERE in drift the multi-hit "
+                         "data/MC difference lives (diffusion + attenuation both scale with drift).")
+    ap.add_argument("--drift-edges-us", type=float, nargs="+", default=None,
+                    help="drift-time slice edges in us for --drift-slices (default 0 50 100 ... 500).")
+    ap.add_argument("--drift-tick-us", type=float, default=0.1,
+                    help="microseconds per t_drift tick (default 0.1 = ts), to convert the FLOW t_drift "
+                         "(ticks) into the us windows of --drift-edges-us.")
     args = ap.parse_args()
     os.makedirs(args.outdir, exist_ok=True)
     cap = lambda L: L[: args.max_files] if args.max_files else L
@@ -616,6 +634,70 @@ def main():
             plt.close(fig)
             print(f"wrote {sdir}/{_fname}")
 
+    # ---- optional: reference-style DRIFT-TIME-sliced data/MC panels (one panel per drift window) ----
+    # Mirrors the "dQ/dx for all dt" grid: for each drift-time slice, overlay data (solid) + sim (dashed)
+    # for a quantity, area-normalized (%) PER PANEL so each slice is a pure shape comparison (the data/MC
+    # rate imbalance varies strongly with drift). Per-hit quantities (hit Q by multiplicity class) use the
+    # hit's own t_drift (tup[9]); pixel multiplicity uses the pixel's MEAN hit t_drift (tup[10]). No grid
+    # overlay (the ti_mult_grid carries no drift time). Written under <outdir>/drift/.
+    def emit_drift_sliced(edges_us):
+        sdir = os.path.join(args.outdir, "drift"); os.makedirs(sdir, exist_ok=True)
+        tus = max(float(args.drift_tick_us), 1e-9)
+        npan = len(edges_us) - 1
+        ncol = min(5, npan); nrow = int(np.ceil(npan / ncol))
+        hitq_quants = [("multAll", "all hits",          lambda n: np.ones(n.shape, bool)),
+                       ("multi",   "multi-hit (n >= 2)", lambda n: n >= 2),
+                       ("mult1",   "single-hit (n = 1)", lambda n: n == 1)]
+
+        def grid_fig(fname, suptitle, xlabel, ylabel, draw):
+            fig, axes = plt.subplots(nrow, ncol, figsize=(3.3 * ncol, 3.0 * nrow),
+                                     squeeze=False, sharex=True, sharey=False)
+            axf = axes.ravel()
+            for p in range(npan):
+                lo, hi = edges_us[p] / tus, edges_us[p + 1] / tus          # us -> ticks
+                draw(axf[p], lo, hi)
+                axf[p].set_title(f"{edges_us[p]:.0f} $\\leq$ t < {edges_us[p+1]:.0f} $\\mu$s", fontsize=9)
+                axf[p].grid(alpha=.4, color=GRID_COLOR, lw=0.5); axf[p].legend(fontsize=6)
+            for p in range(npan, nrow * ncol):
+                axf[p].axis("off")
+            fig.suptitle(suptitle)
+            fig.supxlabel(xlabel); fig.supylabel(ylabel)
+            fig.tight_layout(); fig.savefig(f"{sdir}/{fname}", dpi=120); plt.close(fig)
+            print(f"wrote {sdir}/{fname}")
+
+        for prc in args.prc:
+            ser = series(prc)
+            for slug, mtitle, msel in hitq_quants:
+                def draw(ax, lo, hi, _msel=msel):
+                    for lbl, col, ls, tup in ser:
+                        q, n, td = tup[0], tup[1], tup[9]
+                        m = (td >= lo) & (td < hi) & _msel(n)
+                        name = lbl.split(" prc")[0]
+                        if not m.any():
+                            ax.plot([], [], ls=ls, color=col, label=f"{name}: N=0"); continue
+                        ctr, h = counts(q[m]); tot = h.sum()
+                        ax.step(ctr, 100.0 * h / tot, where="mid", ls=ls, color=col, lw=1.4,
+                                label=f"{name}: N={int(tot):,}")
+                    ax.set_xlim(QMIN, QMAX)
+                grid_fig(f"drift_hitq_{slug}_prc{prc}.png",
+                         f"prc{prc}: hit Q by drift time -- {mtitle}",
+                         "hit Q [ke$^-$]", "hits per bin [%]", draw)
+
+            def draw_m(ax, lo, hi):
+                for lbl, col, ls, tup in ser:
+                    mm, tpd = tup[2], tup[10]
+                    msk = (tpd >= lo) & (tpd < hi)
+                    name = lbl.split(" prc")[0]
+                    if not msk.any():
+                        ax.plot([], [], ls=ls, color=col, label=f"{name}: N=0"); continue
+                    hh, _ = np.histogram(mm[msk], bins=mbins); hh = hh.astype(float); tot = hh.sum()
+                    ax.step(mctr, 100.0 * hh / tot, where="mid", ls=ls, color=col, lw=1.4,
+                            label=f"{name}: N={int(tot):,}")
+                ax.set_xlim(0.5, NM + 0.5)
+            grid_fig(f"drift_pixmult_prc{prc}.png",
+                     f"prc{prc}: pixel hit multiplicity by drift time",
+                     "pixel hit multiplicity", "fired pixels per bin [%]", draw_m)
+
     # ---- per-pixel-threshold bins (optional): 1-ke- windows centered on the scan values + under/over.
     # `sub` masks a dataset tuple to the pixels whose OWN threshold falls in [lo,hi): per-hit arrays
     # (q,n,thr_hit) by thr_hit[tup[5]], per-pixel arrays (m,qlast,thr_pix) by thr_pix[tup[6]]; nev (the
@@ -671,6 +753,13 @@ def main():
         emit_plots(scheme, lambda t: t)                     # full sample (all pixels)
         for tag, lo, hi, note in thr_bins:                  # per-pixel-threshold bins (if --thr-bins)
             emit_plots(scheme, bin_sub(lo, hi), tag=f"thrbin_{tag}")
+
+    if args.drift_slices:
+        edges = (sorted(args.drift_edges_us) if args.drift_edges_us
+                 else list(np.arange(0.0, 500.1, 50.0)))
+        print(f"\ndrift-time slices (us): {[f'{e:.0f}' for e in edges]}  "
+              f"(tick={args.drift_tick_us} us)")
+        emit_drift_sliced(edges)
 
 
 if __name__ == "__main__":
