@@ -254,13 +254,17 @@ def fit_joint(Ff_list, d_list, reg=0.0, w0=None, prior=0.0):
     return fit_weights(np.hstack(Ff_list), np.concatenate(d_list), reg=reg, w0=w0, prior=prior)
 
 
-def fit_stats(T, Tf, Ff, d, w, vals, thr_lo, thr_hi):
+def fit_stats(T, Tf, Ff, d, w, vals, thr_lo, thr_hi, qmask=None):
     """numbers for the summary text file (these USED to be annotated on the plot). All are mean/width
-    of distributions, not peaks: map m/s over the fit range, fitted-w(T) m/s, and the data residual."""
+    of distributions, not peaks: map m/s over the fit range, fitted-w(T) m/s, and the data residual.
+    `qmask` (bool over the Q bins) restricts the residual to the fitted Q range (--fit-qmax)."""
     inr = vals[(vals >= thr_lo) & (vals <= thr_hi)]
     fm, fs = moments(Tf, w)
+    r = mixture(Ff, w) - d
+    if qmask is not None:
+        r = r[qmask]
     return dict(map_m=float(inr.mean()), map_s=float(inr.std()), fit_m=float(fm), fit_s=float(fs),
-                resid=float(np.sqrt(((mixture(Ff, w) - d) ** 2).sum()) * BINW),
+                resid=float(np.sqrt((r ** 2).sum()) * BINW),
                 grid_lo=float(T.min()), grid_hi=float(T.max()),
                 frac_extrap=float(((vals < T.min()) | (vals > T.max())).mean()), n_inr=int(inr.size))
 
@@ -381,21 +385,31 @@ def plot_basis(T, F, base_T, vals, outpath, observable, use_rst, extrap=False):
     print(f"  wrote {outpath}")
 
 
-def _q_panel(ax, d, pk, mfit, title, pk_sim=None, sim_r=None, prc=None):
-    """shared LEFT-panel style: data vs the MC curves. Two of them are the SAME nominal thresholds
-    produced two ways -- pk_sim (optional) is mkramer's FULL larnd-sim MC, labeled by its sim config
-    'sim r<R> prc<P>' (consistent with the other Q plots); pk is our mono-threshold basis interpolated
-    +mixed by that same map (predict_known). Their agreement is a basis-closure check. mfit = the fit.
-    The Q axis spans the full [0,50] ke- used by the other Q plots (fsdcube_hitq_datamc.py)."""
-    ax.step(CTR, d, where="mid", lw=2.2, color=DATA_COLOR, label="data")
+def _q_curves(pk, mfit, pk_sim=None, sim_r=None, prc=None):
+    """the MC curves (not data) shared by a Q panel and its ratio subpanel, as (y, color, ls, lw, label).
+    Two are the SAME nominal thresholds two ways: pk_sim (optional) = mkramer's FULL larnd-sim MC, labeled
+    'sim r<R> prc<P>'; pk = our mono-threshold basis interpolated+mixed by that map (predict_known) -- their
+    agreement is a basis-closure check. mfit = the fitted mixture."""
+    curves = []
     if pk_sim is not None:
         lab = "MC - sim" + (f" r{sim_r}" if sim_r is not None else "") + (f" prc{prc}" if prc is not None else "")
-        ax.step(CTR, pk_sim, where="mid", lw=1.8, color="#009E73", label=lab)
-    ax.step(CTR, pk, where="mid", lw=1.8, ls="--", color="#0072B2", label="MC - Nominal Map (interp)")
-    ax.step(CTR, mfit, where="mid", lw=2.0, color="#D55E00", label="MC - Threshold Fit")
+        curves.append((pk_sim, "#009E73", "-", 1.8, lab))
+    curves.append((pk, "#0072B2", "--", 1.8, "MC - Nominal Map (interp)"))
+    curves.append((mfit, "#D55E00", "-", 2.0, "MC - Threshold Fit"))
+    return curves
+
+
+def _q_panel(ax, d, curves, title, qmax=None, show_xlabel=True):
+    """shared LEFT-panel style: data (solid black) vs the MC `curves` from _q_curves. The Q axis spans
+    [0, qmax] -- the FIT range when capped by --fit-qmax, else the full [0,50] used by the other Q plots."""
+    ax.step(CTR, d, where="mid", lw=2.2, color=DATA_COLOR, label="data")
+    for y, col, ls, lw, lab in curves:
+        ax.step(CTR, y, where="mid", lw=lw, ls=ls, color=col, label=lab)
     ax.set_title(title)
-    ax.set_xlabel("hit Q [ke$^-$]"); ax.set_ylabel("density"); ax.legend(fontsize=9)
-    ax.grid(alpha=0.25, lw=0.6); ax.set_xlim(0, 50)
+    if show_xlabel:
+        ax.set_xlabel("hit Q [ke$^-$]")
+    ax.set_ylabel("density"); ax.legend(fontsize=9)
+    ax.grid(alpha=0.25, lw=0.6); ax.set_xlim(QMIN, qmax if qmax else QMAX)
 
 
 def _thr_panel(ax, Tf, w, vals):
@@ -414,34 +428,66 @@ def _thr_panel(ax, Tf, w, vals):
     ax.set_xlim(tlo, thi); ax.legend(loc="upper right", fontsize=9); ax.grid(alpha=0.25, lw=0.6)
 
 
-def plot_fit(T, F, Tf, w_fit, d, vals, prc, outpath, extrap=False, mc_d=None, sim_r=None):
-    """per-prc 2-panel fit plot: LEFT 'prc<P>' (data vs the full-sim, nominal-map & threshold-fit
-    curves), RIGHT 'Threshold Distributions' (real per-pixel map vs fitted w(T)). Numbers -> summary."""
-    f, ax = plt.subplots(1, 2, figsize=(12, 4.4))
+def _ratio_panel(ax, d, curves, qmax=None):
+    """MC/data ratio subpanel under a Q panel: each MC curve divided by the data density, same colors/
+    styles, with a dotted unity line. Bins where the data is near zero (< 2% of its peak) are blanked so
+    the ratio does not blow up; the y-range is set from the finite ratios (1-99 pct, padded)."""
+    dmax = float(d.max()) if d.size else 0.0
+    m = d > (0.02 * dmax) if dmax > 0 else np.zeros(d.shape, bool)
+    allr = []
+    for y, col, ls, lw, _lab in curves:
+        r = np.full(d.shape, np.nan)
+        r[m] = y[m] / d[m]
+        ax.step(CTR, r, where="mid", lw=lw, ls=ls, color=col)
+        allr.append(r[m])
+    ax.axhline(1.0, color=DATA_COLOR, lw=1.0, ls=":")
+    ax.set_xlabel("hit Q [ke$^-$]"); ax.set_ylabel("MC / data", fontsize=8)
+    ax.grid(alpha=0.25, lw=0.6); ax.set_xlim(QMIN, qmax if qmax else QMAX)
+    a = np.concatenate(allr) if allr else np.zeros(0)
+    a = a[np.isfinite(a)]
+    if a.size:
+        lo, hi = np.percentile(a, [1, 99]); pad = 0.1 * (hi - lo + 1e-6)
+        ax.set_ylim(max(0.0, lo - pad), hi + pad)
+
+
+def plot_fit(T, F, Tf, w_fit, d, vals, prc, outpath, extrap=False, mc_d=None, sim_r=None, qmax=None):
+    """per-prc fit plot: LEFT 'prc<P>' Q density (data vs full-sim, nominal-map & threshold-fit) with a
+    MC/data RATIO subpanel beneath it, RIGHT 'Threshold Distributions' (real map vs fitted w(T)). The Q
+    panels crop to [0, qmax] = the fit range when --fit-qmax is set. Numbers -> summary."""
+    fig = plt.figure(figsize=(12, 5.2))
+    gs = fig.add_gridspec(2, 2, height_ratios=[3, 1], hspace=0.06, wspace=0.22)
+    ax_main = fig.add_subplot(gs[0, 0]); ax_rat = fig.add_subplot(gs[1, 0], sharex=ax_main)
+    ax_thr = fig.add_subplot(gs[:, 1])
     pk = predict_known(T, F, vals, extrap=extrap)
     mfit = mixture(interp_basis(T, F, Tf, extrap=extrap), w_fit)
-    _q_panel(ax[0], d, pk, mfit, f"prc{prc}", pk_sim=mc_d, sim_r=sim_r, prc=prc)
-    _thr_panel(ax[1], Tf, w_fit, vals)
-    f.tight_layout(); f.savefig(outpath, dpi=130); plt.close(f)
+    curves = _q_curves(pk, mfit, pk_sim=mc_d, sim_r=sim_r, prc=prc)
+    _q_panel(ax_main, d, curves, f"prc{prc}", qmax=qmax, show_xlabel=False)
+    ax_main.tick_params(labelbottom=False)
+    _ratio_panel(ax_rat, d, curves, qmax=qmax)
+    _thr_panel(ax_thr, Tf, w_fit, vals)
+    fig.savefig(outpath, dpi=130, bbox_inches="tight"); plt.close(fig)
     print(f"  wrote {outpath}")
 
 
-def plot_joint(specs, Tf, vals, w_joint, outpath, extrap=False):
-    """joint-fit plot: one Q-density panel per fitted spectrum (data vs nominal map & the SHARED
-    threshold-fit mixture), then a final 'Threshold Distributions' panel with the one shared w(T). The
-    spectra are whatever the joint fit spanned -- one per prc today, one per (prc x observable) once the
-    whole Q-plot suite is opted in -- so this panel row grows with the suite automatically."""
+def plot_joint(specs, Tf, vals, w_joint, outpath, extrap=False, qmax=None):
+    """joint-fit plot: one Q-density panel (+ MC/data ratio subpanel) per fitted spectrum, then a final
+    'Threshold Distributions' panel with the one shared w(T). The spectra are whatever the joint fit
+    spanned -- one per prc today, one per (prc x observable) once the whole Q-plot suite is opted in --
+    so the panel row grows with the suite automatically. Q panels crop to [0, qmax] (fit range)."""
     n = len(specs)
-    f, ax = plt.subplots(1, n + 1, figsize=(6.0 * (n + 1), 4.4))
-    if n == 0:
-        ax = [ax]
+    fig = plt.figure(figsize=(6.0 * (n + 1), 5.2))
+    gs = fig.add_gridspec(2, n + 1, height_ratios=[3, 1], hspace=0.06, wspace=0.25)
     for i, c in enumerate(specs):
+        ax_main = fig.add_subplot(gs[0, i]); ax_rat = fig.add_subplot(gs[1, i], sharex=ax_main)
         pk = predict_known(c["T"], c["F"], vals, extrap=extrap)
         mfit = mixture(c["Ff"], w_joint)
-        _q_panel(ax[i], c["d"], pk, mfit, c["label"], pk_sim=c.get("mc_d"),
-                 sim_r=c.get("sim_r"), prc=c.get("prc"))
-    _thr_panel(ax[n], Tf, w_joint, vals)
-    f.tight_layout(); f.savefig(outpath, dpi=130); plt.close(f)
+        curves = _q_curves(pk, mfit, pk_sim=c.get("mc_d"), sim_r=c.get("sim_r"), prc=c.get("prc"))
+        _q_panel(ax_main, c["d"], curves, c["label"], qmax=qmax, show_xlabel=False)
+        ax_main.tick_params(labelbottom=False)
+        _ratio_panel(ax_rat, c["d"], curves, qmax=qmax)
+    ax_thr = fig.add_subplot(gs[:, n])
+    _thr_panel(ax_thr, Tf, w_joint, vals)
+    fig.savefig(outpath, dpi=130, bbox_inches="tight"); plt.close(fig)
     print(f"  wrote {outpath}")
 
 
@@ -479,6 +525,10 @@ def write_summary(path, args, specs, joint, vals):
     A(f"  simplex (Duchi et al. 2008) -- on a grid of {n_fit} threshold nodes ({binw_fit:.3f} ke- apart)")
     A(f"  over [{args.thr_lo:.2f}, {args.thr_hi:.2f}] ke-. The nominal-map histogram uses this SAME binning, so")
     A(f"  the two threshold distributions on the plot are directly comparable.")
+    if args.fit_qmax:
+        A(f"  The objective is evaluated only over hit Q in [0, {args.fit_qmax:.1f}] ke- (--fit-qmax): the")
+        A(f"  near-zero high-Q tail bins add noise without constraining w(T), so they are dropped from the")
+        A(f"  fit, and the Q panels (and all residuals below) are over that same range.")
     A("  The simplex constraint makes sum_T w(T) f_T(Q) itself a normalized density. Pure numpy (no")
     A("  scipy, no GPU); the fit is a few ms and runs locally from the saved data_density_prc*.npz.")
     if args.reg > 0:
@@ -513,8 +563,8 @@ def write_summary(path, args, specs, joint, vals):
     A("                         (larndsim/bin/thresholds_fsdcube.npz) over the fit range -- the")
     A("                         threshold distribution the simulation actually used.")
     A("  Threshold Fit m +/- s: mean and width of the FITTED distribution w(T) -- what the data prefer.")
-    A("  data residual        : L2 norm of (fit mixture - data) over the Q axis; smaller = the mixture")
-    A("                         reproduces the measured spectrum better.")
+    A("  data residual        : L2 norm of (fit mixture - data) over the fitted Q range; smaller = the")
+    A("                         mixture reproduces the measured spectrum better.")
     A()
     A(f"RESULTS -- independent per-spectrum fits  (observable(s): {', '.join(obs_list)})")
     A("-" * 36)
@@ -594,6 +644,11 @@ def main():
     ap.add_argument("--thr-hi", type=float, default=15.0,
                     help="high edge of the fit's threshold range in ke- (default 15.0 = the top simulated "
                          "node once the basis is grown to [1.25,15]; the thin tail to 20 ke- extrapolates)")
+    ap.add_argument("--fit-qmax", type=float, default=None,
+                    help="cap the hit-Q range used in the fit (and shown on the Q panels) to [0,FIT_QMAX] "
+                         "ke- (default: the full 0-50). The near-zero high-Q tail bins add noise to the "
+                         "NNLS; e.g. --fit-qmax 30 fits the bulk and the Q panels crop to match. The "
+                         "reported data/sim/basis residuals are then all over [0,FIT_QMAX] too.")
     ap.add_argument("--no-extrapolate", dest="extrapolate", action="store_false",
                     help="disable the linear-spline extrapolation and clamp thresholds outside the simulated "
                          "node range to the edge shape. With a basis grown to [1.25,15] the fit range is "
@@ -642,6 +697,11 @@ def main():
         args.sim_base = os.path.expanduser(args.sim_base)
     # fit node count: explicit --n-fine, else derived from the bin width so map & fit share one binning.
     n_fine = args.n_fine or max(int(round((args.thr_hi - args.thr_lo) / args.thr_binw)) + 1, 2)
+    # --fit-qmax caps the Q bins used in the NNLS objective (and the plotted Q range); default = full axis.
+    fit_qmax = float(args.fit_qmax) if args.fit_qmax else QMAX
+    qm = CTR <= fit_qmax
+    if args.fit_qmax:
+        print(f"fit Q range capped to [0,{fit_qmax:.1f}] ke- ({int(qm.sum())}/{QBINS} bins)")
     os.makedirs(args.outdir, exist_ok=True)
     grids = parse_grid(args.grid, args.prc)
     vals_all = map_thresholds(args.thr_map)
@@ -712,17 +772,17 @@ def main():
             b = bases[obs]; T, F, Tf, Ff = b["T"], b["F"], b["Tf"], b["Ff"]
             w0 = seed_from_map(Tf, vals_all) if args.seed_map else None
             d, ndat = dens[obs]; mc_d = mc.get(obs)
-            w_fit = fit_weights(Ff, d, reg=args.reg, w0=w0, prior=args.prior)
+            w_fit = fit_weights(Ff[:, qm], d[qm], reg=args.reg, w0=w0, prior=args.prior)
             label = f"prc{prc}" if len(args.observable) == 1 else f"prc{prc} {obs}"
             if obs == primary:
                 out_png = f"thrfit_selftest_prc{prc}.png" if args.self_test else f"thrfit_prc{prc}.png"
                 plot_fit(T, F, Tf, w_fit, d, vals_all, prc, os.path.join(args.outdir, out_png),
-                         extrap=args.extrapolate, mc_d=mc_d, sim_r=args.sim_r)
-            st = fit_stats(T, Tf, Ff, d, w_fit, vals_all, args.thr_lo, args.thr_hi)
+                         extrap=args.extrapolate, mc_d=mc_d, sim_r=args.sim_r, qmax=fit_qmax)
+            st = fit_stats(T, Tf, Ff, d, w_fit, vals_all, args.thr_lo, args.thr_hi, qmask=qm)
             if mc_d is not None:   # full-sim vs data, and basis-closure (nominal-map interp vs full sim)
                 pk = predict_known(T, F, vals_all, extrap=args.extrapolate)
-                st["mc_resid"] = float(np.sqrt(((mc_d - d) ** 2).sum()) * BINW)
-                st["basis_resid"] = float(np.sqrt(((pk - mc_d) ** 2).sum()) * BINW)
+                st["mc_resid"] = float(np.sqrt((((mc_d - d) ** 2)[qm]).sum()) * BINW)
+                st["basis_resid"] = float(np.sqrt((((pk - mc_d) ** 2)[qm]).sum()) * BINW)
             print(f"  {label} (reset {use_rst} cyc): fit {st['fit_m']:.2f}+/-{st['fit_s']:.2f} ke- vs "
                   f"map {st['map_m']:.2f}+/-{st['map_s']:.2f} (resid {st['resid']:.2e}, n_data={ndat})"
                   + (f"; sim r{args.sim_r} vs data {st['mc_resid']:.2e}, basis-closure {st['basis_resid']:.2e}"
@@ -737,12 +797,13 @@ def main():
     if len(specs) >= 2:
         Tf = specs[0]["Tf"]
         w0 = seed_from_map(Tf, vals_all) if args.seed_map else None
-        w_j = fit_joint([c["Ff"] for c in specs], [c["d"] for c in specs],
+        w_j = fit_joint([c["Ff"][:, qm] for c in specs], [c["d"][qm] for c in specs],
                         reg=args.reg, w0=w0, prior=args.prior)
         tag = "thrfit_joint_selftest.png" if args.self_test else "thrfit_joint.png"
-        plot_joint(specs, Tf, vals_all, w_j, os.path.join(args.outdir, tag), extrap=args.extrapolate)
+        plot_joint(specs, Tf, vals_all, w_j, os.path.join(args.outdir, tag),
+                   extrap=args.extrapolate, qmax=fit_qmax)
         jm, js = moments(Tf, w_j)
-        resids = {c["label"]: float(np.sqrt(((mixture(c["Ff"], w_j) - c["d"]) ** 2).sum()) * BINW)
+        resids = {c["label"]: float(np.sqrt((((mixture(c["Ff"], w_j) - c["d"]) ** 2)[qm]).sum()) * BINW)
                   for c in specs}
         joint = dict(labels=[c["label"] for c in specs], w=w_j, fit_m=float(jm), fit_s=float(js), resids=resids)
         print(f"  joint fit ({'+'.join(c['label'] for c in specs)}): shared thresholds "
