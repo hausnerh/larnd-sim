@@ -73,6 +73,7 @@ DT_UNIT = "ticks"                                        # axis label for the ti
 DUNE_COLORS = ["#000000", "#D55E00", "#56B4E9", "#E69F00", "#009E73", "#CC79A7", "#0072B2", "#F0E442"]
 DATA_COLOR, MC_COLORS = DUNE_COLORS[0], DUNE_COLORS[1:]
 GRID_COLOR = "#b2b2b2"                                   # dune.mplstyle grid.color
+PROD_COLOR = "#009E73"                                   # the extra --prod production overlay (green, dash-dot)
 
 # the REAL per-pixel discriminator threshold map (electrons) -- the same map the fsd_cube
 # larnd-sim config loads (larndsim/config/config.yaml: PIXEL_THRESHOLDS_FILE), so mkramer's MC
@@ -234,12 +235,48 @@ def data_files(data_base, prc):
     return sorted((Path(data_base) / f"lt_prc{prc}").rglob("*.hdf5"))
 
 
+def parse_prod(tokens, prcs):
+    """--prod tokens -> {prc: [FLOW files]} for the EXTRA production overlay (e.g. the hackathon_2026 sim).
+    Tokens are 'prc=glob' (explicit per prc) or bare globs/dirs aligned with --prc order. A bare directory
+    is searched recursively for *.FLOW.hdf5; a glob is expanded. Mirrors the fit's --grid token handling."""
+    import glob as _glob
+    def _resolve(spec):
+        p = Path(os.path.expanduser(spec))
+        if p.is_dir():
+            return sorted(p.rglob("*.FLOW.hdf5"))
+        return sorted(Path(x) for x in _glob.glob(os.path.expanduser(spec)))
+    if not tokens:
+        return {}
+    if all("=" in t and t.split("=", 1)[0].strip().lstrip("-").isdigit() for t in tokens):
+        m = {int(t.split("=", 1)[0]): t.split("=", 1)[1] for t in tokens}
+        miss = [p for p in prcs if p not in m]
+        if miss:
+            print(f"  !! --prod: no spec for prc {miss} -> those panels get no production overlay")
+        return {p: _resolve(m[p]) for p in prcs if p in m}
+    if len(tokens) == 1:
+        if len(prcs) > 1:
+            print(f"  !! one --prod spec for {len(prcs)} prc panels -> the SAME files on all; pass one per "
+                  f"prc ('prc=glob' or {len(prcs)} specs) for panel-specific production.")
+        return {p: _resolve(tokens[0]) for p in prcs}
+    if len(tokens) == len(prcs):
+        return {p: _resolve(tokens[i]) for i, p in enumerate(prcs)}
+    raise SystemExit(f"--prod: {len(tokens)} specs for {len(prcs)} prc; pass 1, {len(prcs)}, or 'prc=glob'.")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--prc", type=int, nargs="+", default=[2, 16], help="parity configs to plot (panels)")
     ap.add_argument("--sim-r", type=int, nargs="+", default=[3, 4],
                     help="sim readout radius/radii to overlay as separate MC curves, e.g. 3 4 (default both)")
     ap.add_argument("--sim-var", default="", help="sim variant suffix, e.g. _noFFE (default none)")
+    ap.add_argument("--prod", nargs="+", default=None,
+                    help="EXTRA production overlay (e.g. the hackathon_2026 sim) as a 3rd series on EVERY "
+                         "plot: per-prc FLOW files given as 'prc=glob' tokens or bare globs/dirs aligned "
+                         "with --prc (quote globs so the shell does not pre-expand them). A bare dir is "
+                         "searched recursively for *.FLOW.hdf5. Read + binned EXACTLY like data/sim (same "
+                         "ADC cut, same t_field), so it joins the hit-Q, multiplicity, drift and dt plots.")
+    ap.add_argument("--prod-label", default="prod",
+                    help="legend label for the --prod overlay (e.g. 'hackathon r4'; default 'prod')")
     ap.add_argument("--data-base", default=DATA_BASE_DEF)
     ap.add_argument("--sim-base", default=SIM_BASE_DEF)
     ap.add_argument("--adc-min", type=float, default=CUTS["adc_min"])
@@ -335,6 +372,7 @@ def main():
               f"{thr_dense.min():.2f}-{thr_dense.max():.2f} ke-, default {thr_def:.2f} ke-)")
 
     # gather per-hit (Q, multiplicity, last-hit Q[, thresholds]) for data + each sim radius, per prc
+    prod_by_prc = parse_prod(args.prod, args.prc)   # optional 3rd "production" overlay (e.g. hackathon_2026)
     store = {}
     for prc in args.prc:
         df = cap(data_files(args.data_base, prc))
@@ -350,6 +388,12 @@ def main():
             store[(prc, "sim", r)] = accumulate_q(sf, args.adc_min, args.adc_max, args.max_events,
                                                   thr_dense=thr_dense, thr_default=thr_def or 5.0,
                                                   t_field=args.dt_field)
+        if prc in prod_by_prc:
+            pf = cap(prod_by_prc[prc])
+            print(f" prod ({args.prod_label}): {len(pf)} files")
+            store[(prc, "prod")] = accumulate_q(pf, args.adc_min, args.adc_max, args.max_events,
+                                                thr_dense=thr_dense, thr_default=thr_def or 5.0,
+                                                t_field=args.dt_field)
 
     # time-between-hits x-axis: shared across data/MC/prc so the curves are comparable. Auto =
     # 99th percentile of ALL Δt (robust to a long tail), overridable with --dt-max.
@@ -372,7 +416,7 @@ def main():
     print(f"  min / P0.1 / P1 / P5 Δt per dataset ({DT_UNIT}):")
     for k in sorted(store, key=lambda kk: (kk[0], kk[1] != "data", kk)):
         d = store[k][7]
-        tag = "data" if k[1] == "data" else f"sim r{k[2]}"
+        tag = "data" if k[1] == "data" else (args.prod_label if k[1] == "prod" else f"sim r{k[2]}")
         if d.size:
             lo = np.percentile(d, [0.1, 1.0, 5.0])
             print(f"    prc{k[0]} {tag:<8}: min={d.min():.3g}  P0.1={lo[0]:.3g}  "
@@ -385,6 +429,8 @@ def main():
         out = [(f"data prc{prc}", DATA_COLOR, "-", store[(prc, "data")])]
         for i, r in enumerate(args.sim_r):
             out.append((f"sim r{r} prc{prc}", MC_COLORS[i % len(MC_COLORS)], "--", store[(prc, "sim", r)]))
+        if (prc, "prod") in store:
+            out.append((f"{args.prod_label} prc{prc}", PROD_COLOR, "-.", store[(prc, "prod")]))
         return out
 
     BINW = (QMAX - QMIN) / QBINS
