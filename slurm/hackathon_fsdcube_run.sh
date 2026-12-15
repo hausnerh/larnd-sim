@@ -136,19 +136,25 @@ for prc in $PRCS; do
       "$DET_SRC" > "$PRCDET"
   grep -q "periodic_reset_cycles: ${RESET} " "$PRCDET" || { echo "!! prc$prc: reset override failed in $PRCDET"; rc_all=1; continue; }
 
+  # Crash-safe output: simulate_pixels creates the HDF5 at START, so a crash (e.g. OOM)
+  # leaves a NON-EMPTY partial that `-s` would wrongly treat as done. Write to a .partial
+  # name and promote with mv only on full success, so $LARND exists iff a run completed.
   LARND="$OUT/${stem}.LARND.hdf5"
+  LARND_TMP="$OUT/${stem}.LARND.hdf5.partial"
   if [ -s "$LARND" ]; then echo "prc$prc task$k: $LARND exists, skipping"; continue; fi
+  rm -f "$LARND_TMP"      # discard a crashed prior attempt (simulate_pixels refuses to overwrite)
   echo "=== prc$prc task$k: reset=${RESET} cyc  $IN -> $LARND ==="
   if python -u cli/simulate_pixels.py \
        --config=fsd_cube \
        --input_filename="$IN" \
-       --output_filename="$LARND" \
+       --output_filename="$LARND_TMP" \
        --detector_properties="$PRCDET" \
        "${SIMPROP_ARG[@]}" \
        --rand_seed="$SEED" ${NEVENTS:+--n_events="$NEVENTS"}; then
-    [ -s "$LARND" ] && echo "prc$prc task$k DONE -> $LARND" || { echo "!! prc$prc task$k: exit 0 but no $LARND"; rc_all=1; }
+    if [ -s "$LARND_TMP" ]; then mv -f "$LARND_TMP" "$LARND"; echo "prc$prc task$k DONE -> $LARND";
+    else echo "!! prc$prc task$k: exit 0 but no $LARND_TMP"; rc_all=1; fi
   else
-    rc=$?; echo "!! prc$prc task$k FAILED (exit $rc)"; rc_all=$rc
+    rc=$?; echo "!! prc$prc task$k FAILED (exit $rc) -- discarding partial"; rm -f "$LARND_TMP"; rc_all=$rc
   fi
 done
 
