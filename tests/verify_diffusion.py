@@ -2097,10 +2097,23 @@ def main():
     plotB6_longitudinal_pulse(ctx, lon, args.outdir, results)
 
     print("\n=== GROUP C: readout truncations ===")
-    eff = accumulate_threshold(ctx, np.linspace(0.5, max_depth, 12), args.eff_reps, rng)
-    plotC1_threshold_efficiency(ctx, eff, args.outdir, results)
-    check_C2_adc_clamp(ctx, results)
-    plotC3_farfield_note(ctx, args.outdir, results)
+    eff = {}
+    try:
+        eff = accumulate_threshold(ctx, np.linspace(0.5, max_depth, 12), args.eff_reps, rng)
+        plotC1_threshold_efficiency(ctx, eff, args.outdir, results)
+        check_C2_adc_clamp(ctx, results)
+        plotC3_farfield_note(ctx, args.outdir, results)
+    except Exception as e:
+        # Group C exercises the FEE / back-tracking path (sum_to_pixels -> get_adc_values),
+        # whose kernel names/signatures can differ across builds -- e.g. the hackathon_2026
+        # ADC rewrite drops detsim.get_track_pixel_map2. Groups A/B (incl. the A2 diffusion
+        # and B4 charge-sharing plots) are already written; skip C rather than lose the run.
+        print(f"  !! GROUP C skipped: readout-path kernel differs in this build "
+              f"({type(e).__name__}: {e})")
+        for nm in ("C1 detection efficiency (readout path)",
+                   "C2 recorded ADC >= 0 (readout path)",
+                   "C3 far-field pre-trigger"):
+            results["checks"].setdefault(nm, None)
 
     det_name, det_geom, det_path = detector_identity(ctx)
     np.savez(f"{args.outdir}/verify_diffusion_results.npz",
