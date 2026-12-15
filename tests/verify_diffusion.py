@@ -98,7 +98,29 @@ class SimContext:
 
 
 def load_simulation(args):
-    """Load module0 config + response, import kernels, return a SimContext."""
+    """Load the detector config + response, import kernels, return a SimContext.
+
+    Defaults are module0; `--config <keyword>` (e.g. fsd_cube) resolves all four
+    config files from larndsim/config/config.yaml, matching simulate_pixels.py."""
+    if getattr(args, "config", None):
+        import os
+        from larndsim.config import get_config
+        cfg = get_config(args.config)
+        args.detector = cfg["DET_PROPERTIES"]
+        args.pixel_layout = cfg["PIXEL_LAYOUT"]
+        args.response = cfg["RESPONSE"]
+        # get_config does NOT prefix SIM_PROPERTIES (absent from its CONFIG_DIR), so it
+        # returns a bare filename while set_simulation_properties does a plain open();
+        # resolve it under <module>/simulation_properties/.
+        sim_prop = cfg["SIM_PROPERTIES"]
+        if not os.path.isfile(sim_prop):
+            cand = os.path.join(os.path.dirname(os.path.dirname(args.detector)),
+                                "simulation_properties", os.path.basename(sim_prop))
+            if os.path.isfile(cand):
+                sim_prop = cand
+        args.sim_properties = sim_prop
+        print(f"[config={args.config}] detector={args.detector}\n"
+              f"    response={args.response}\n    sim={args.sim_properties}")
     from numba import cuda
     from numba.cuda.random import create_xoroshiro128p_states
     from larndsim import consts
@@ -115,6 +137,7 @@ def load_simulation(args):
     sc = SimContext(modules, response, ideal_constants(detector))
     sc.config = dict(detector=args.detector, pixel_layout=args.pixel_layout,
                      response=args.response, sim_properties=args.sim_properties)
+    sc.x_axis = getattr(args, "x_axis", "drift-distance")
     return sc
 
 
@@ -143,6 +166,17 @@ def ideal_constants(detector):
     # transverse reach of the near-field response table (the truncation radius)
     d["nearfield_reach"] = detector.MAX_RADIUS * detector.PIXEL_PITCH
     return d
+
+
+def drift_x(ctx, d_cm):
+    """Map a drift-distance array (cm) to the configured plot x-axis. Returns
+    (x_values, x_label): drift distance (cm) as-is, or drift time (us = d/V_DRIFT)
+    when --x-axis drift-time. Only the x-coordinate changes; y-values and the
+    fits (which stay in cm) are untouched."""
+    if getattr(ctx, "x_axis", "drift-distance") == "drift-time":
+        return (np.asarray(d_cm) / ctx.ideal["v_drift"],
+                r"Drift Time $t_{\mathrm{drift}}$ ($\mu$s)")
+    return np.asarray(d_cm), r"Drift Distance $d$ (cm)"
 
 
 def detector_identity(ctx):
@@ -1005,15 +1039,16 @@ def plotA_diffusion_fields(ctx, point, outdir, results):
     sl, st = point["long_diff"], point["tran_diff"]
     fig, ax = _new_ax()
     grid = np.linspace(max(d.min(), 1e-3), d.max(), 50)
+    xd, xlabel = drift_x(ctx, d); xg, _ = drift_x(ctx, grid)
     # ideal sqrt-curves first, as continuous dark lines (solid = long, dashed = tran)
-    plot_fit(ax, grid, ctx.ideal["sigma_long_coeff"] * np.sqrt(grid), ls="-",
+    plot_fit(ax, xg, ctx.ideal["sigma_long_coeff"] * np.sqrt(grid), ls="-",
              label=r"Ideal $\sigma_L = \sqrt{2 D_L d / v_{\mathrm{drift}}}$")
-    plot_fit(ax, grid, ctx.ideal["sigma_tran_coeff"] * np.sqrt(grid), ls="--",
+    plot_fit(ax, xg, ctx.ideal["sigma_tran_coeff"] * np.sqrt(grid), ls="--",
              label=r"Ideal $\sigma_T = \sqrt{2 D_T d / v_{\mathrm{drift}}}$")
     # kernel field values (deterministic in depth -> no statistical error bars)
-    plot_points(ax, d, sl, color="C0", marker="o", label=r"$\sigma_L$ (Kernel)")
-    plot_points(ax, d, st, color="C1", marker="s", label=r"$\sigma_T$ (Kernel)")
-    ax.set_xlabel(r"Drift Distance $d$ (cm)")
+    plot_points(ax, xd, sl, color="C0", marker="o", label=r"$\sigma_L$ (Kernel)")
+    plot_points(ax, xd, st, color="C1", marker="s", label=r"$\sigma_T$ (Kernel)")
+    ax.set_xlabel(xlabel)
     ax.set_ylabel(r"Diffusion Width $\sigma$ (cm)")
     ax.legend(); ax.grid(alpha=0.3)
     _save(fig, f"{outdir}/diffA2_diffusion_fields.png")
@@ -1042,10 +1077,11 @@ def plotA_lifetime(ctx, muon, outdir, results):
     lam_fit = -1.0 / slope
     fig, ax = _new_ax()
     ax.set_yscale("log")
-    plot_fit(ax, bd, np.exp(intercept) * np.exp(-bd / ctx.ideal["atten_length"]),
+    xbd, xlabel = drift_x(ctx, bd)
+    plot_fit(ax, xbd, np.exp(intercept) * np.exp(-bd / ctx.ideal["atten_length"]),
              label=r"Ideal $\exp(-d/\lambda)$, $\lambda = v_{\mathrm{drift}}\tau$")
-    plot_points(ax, bd, bs, yerr=be, label=r"Binned Survival")
-    ax.set_xlabel(r"Drift Distance $d$ (cm)")
+    plot_points(ax, xbd, bs, yerr=be, label=r"Binned Survival")
+    ax.set_xlabel(xlabel)
     ax.set_ylabel(r"Surviving Charge Fraction $N_{\mathrm{out}}/N_{\mathrm{in}}$")
     ax.legend(); ax.grid(alpha=0.3)
     _save(fig, f"{outdir}/diffA3_lifetime.png")
@@ -1139,10 +1175,11 @@ def plotB2_charge_integrity(ctx, depths, outdir, results, n_rep=6, seed0=50000):
     lam_fit = -1.0 / slope
     fig, ax = _new_ax()
     ax.set_yscale("log")
-    plot_fit(ax, d, np.exp(intercept) * np.exp(-d / ctx.ideal["atten_length"]),
+    xd, xlabel = drift_x(ctx, d)
+    plot_fit(ax, xd, np.exp(intercept) * np.exp(-d / ctx.ideal["atten_length"]),
              label=r"Pure Lifetime $\exp(-d/\lambda)$")
-    plot_points(ax, d, q, yerr=qe, label=r"Collection-Pixel Charge / Input Electron")
-    ax.set_xlabel(r"Drift Distance $d$ (cm)")
+    plot_points(ax, xd, q, yerr=qe, label=r"Collection-Pixel Charge / Input Electron")
+    ax.set_xlabel(xlabel)
     ax.set_ylabel(r"Collected Charge / Input Electron")
     ax.legend(); ax.grid(alpha=0.3)
     _save(fig, f"{outdir}/diffB2_charge_integrity.png")
@@ -1229,10 +1266,11 @@ def plotB4_charge_sharing(ctx, share, outdir, results):
     theory = 0.5 * (1.0 - np.array([erf(delta / (sqrt(2.0) * s)) if s > 0 else 1.0
                                     for s in sigT]))
     fig, ax = _new_ax()
-    plot_fit(ax, d, 100 * theory,
+    xd, xlabel = drift_x(ctx, d)
+    plot_fit(ax, xd, 100 * theory,
              label=r"$\frac{1}{2}\,\mathrm{erfc}(\delta / \sqrt{2}\,\sigma_T)$")
-    plot_points(ax, d, 100 * leak, yerr=100 * leak_e, label=r"Observed Leak Fraction")
-    ax.set_xlabel(r"Drift Distance $d$ (cm)")
+    plot_points(ax, xd, 100 * leak, yerr=100 * leak_e, label=r"Observed Leak Fraction")
+    ax.set_xlabel(xlabel)
     ax.set_ylabel(r"Charge Leaked Across Boundary (%)")
     ax.legend(); ax.grid(alpha=0.3)
     _save(fig, f"{outdir}/diffB4_charge_sharing.png")
@@ -1379,9 +1417,10 @@ def plotC1_threshold_efficiency(ctx, eff, outdir, results):
         e_err = np.sqrt(np.clip(e * (1 - e), 0, None) / np.where(n > 0, n, np.nan))
     fig, ax = _new_ax()
     ax.axhline(1.0, color="grey", lw=0.6)
-    plot_points(ax, d, e, yerr=e_err, label=r"Detection Efficiency")
+    xd, xlabel = drift_x(ctx, d)
+    plot_points(ax, xd, e, yerr=e_err, label=r"Detection Efficiency")
     ax.set_ylim(0, 1.05)
-    ax.set_xlabel(r"Drift Distance $d$ (cm)")
+    ax.set_xlabel(xlabel)
     ax.set_ylabel(r"Detection Efficiency")
     ax.grid(alpha=0.3); ax.legend()
     _save(fig, f"{outdir}/diffC1_threshold_efficiency.png")
@@ -1979,6 +2018,14 @@ def parse_args():
                     default="larndsim/pixel_layouts/multi_tile_layout-2.4.16_v4.yaml")
     ap.add_argument("--sim-properties",
                     default="larndsim/simulation_properties/singles_sim.yaml")
+    ap.add_argument("--config", default=None,
+                    help="larndsim config keyword (e.g. fsd_cube): resolves "
+                         "detector/pixel-layout/response/sim-properties from "
+                         "config.yaml, overriding the individual module0 defaults")
+    ap.add_argument("--x-axis", choices=["drift-distance", "drift-time"],
+                    default="drift-distance",
+                    help="x-axis for the vs-depth money plots (A2/A3/B2/B4/C1): "
+                         "drift distance (cm) or drift time (us = d / V_DRIFT)")
     ap.add_argument("--n-muons", type=int, default=2000)
     ap.add_argument("--n-points", type=int, default=40, help="point-source depth grid size")
     ap.add_argument("--max-depth", type=float, default=None,
