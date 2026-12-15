@@ -38,6 +38,10 @@
 #   OUTBASE           output dir (default $ND_WORK/hackathon_fsdcube)
 #   SEED              --rand_seed (default 1)
 #   NEVENTS           cap events per file (default: all)
+#   EVT_BATCH         event_batch_size (TPCs/batch; default 1) -- OOM control, physics-neutral
+#   SEG_BATCH         segment_batch_size (default 2000)        -- OOM control, physics-neutral
+#   MAX_TPP           max_tracks_per_pixel (default 20)        -- OOM control, trims truth only
+#   SIM_SRC           base sim-properties to patch (default the FFE one in HACK_SRC)
 #
 # Submit (24 input files -> --array=0-23; each task does all prcs for one file):
 #   HACK_SRC=$ND_WORK/hackathon_2026 NFILES=24 \
@@ -75,6 +79,16 @@ FILE_OFFSET="${FILE_OFFSET:-0}"
 PRCS="${PRCS:-2 16}"
 OUTBASE="${OUTBASE:-$ND_WORK/hackathon_fsdcube}"
 SEED="${SEED:-1}"
+# --- OOM controls. The hackathon ADC rewrite (do_digitize_and_update) + FSD-Cube's
+#     long drift (~47.75 cm / 0.107 cm/us ~= 4500 ticks) + far-field (many induction
+#     pixels) overflow a 40 GB A100 at the stock batch sizes (seen: CUDA_ERROR_OUT_OF_
+#     MEMORY in do_digitize_and_update). event/segment batch size are PHYSICS-NEUTRAL
+#     (identical output, just chunked smaller); MAX_TPP only trims truth back-tracking
+#     depth, NOT the ADC/hit-multiplicity the study uses. Tune down further if it recurs.
+EVT_BATCH="${EVT_BATCH:-1}"        # event_batch_size (TPCs/batch); 1 = one event at a time
+SEG_BATCH="${SEG_BATCH:-2000}"     # segment_batch_size (segments per induction sub-batch)
+MAX_TPP="${MAX_TPP:-20}"           # max_tracks_per_pixel (truth back-tracking depth, was 50)
+SIM_SRC="${SIM_SRC:-$HACK_SRC/larndsim/simulation_properties/cosmic_sim_FFE.yaml}"
 k="${SLURM_ARRAY_TASK_ID:-0}"
 
 [ -d "$HACK_SRC/larndsim" ] || { echo "!! HACK_SRC=$HACK_SRC has no larndsim/"; exit 1; }
@@ -96,6 +110,22 @@ echo "task $k: in=$IN  stem=$stem  prcs=[$PRCS]  out=$OUTBASE  (subset ${FILE_OF
 echo "hackathon tree: $(git -C "$HACK_SRC" rev-parse --short HEAD 2>/dev/null) ($(git -C "$HACK_SRC" rev-parse --abbrev-ref HEAD 2>/dev/null))"
 
 cd "$HACK_SRC" || exit 1
+
+# Per-task sim-properties = the FFE one (far-field + all other settings preserved) with
+# the batch sizes overridden for memory. Strip any existing batch/truth keys, append ours.
+SIMPROP_ARG=()
+if [ -f "$SIM_SRC" ]; then
+  PRCSIM="$OUTBASE/.sim/cosmic_sim_FFE.task${k}.yaml"; mkdir -p "$(dirname "$PRCSIM")"
+  grep -vE '^(segment_batch_size|event_batch_size|max_tracks_per_pixel):' "$SIM_SRC" > "$PRCSIM"
+  { echo "segment_batch_size: ${SEG_BATCH}";
+    echo "event_batch_size: ${EVT_BATCH}";
+    echo "max_tracks_per_pixel: ${MAX_TPP}"; } >> "$PRCSIM"
+  SIMPROP_ARG=(--simulation_properties="$PRCSIM")
+  echo "sim-properties override -> event_batch=${EVT_BATCH} segment_batch=${SEG_BATCH} max_tracks_per_pixel=${MAX_TPP}  ($PRCSIM)"
+else
+  echo "!! SIM_SRC=$SIM_SRC not found; using --config sim-properties (no OOM override) -- OOM may recur"
+fi
+
 rc_all=0
 for prc in $PRCS; do
   RESET=$(( 64 * prc ))                        # 1 prc step = 64 periodic-reset cycles (ts=0.1us)
@@ -114,6 +144,7 @@ for prc in $PRCS; do
        --input_filename="$IN" \
        --output_filename="$LARND" \
        --detector_properties="$PRCDET" \
+       "${SIMPROP_ARG[@]}" \
        --rand_seed="$SEED" ${NEVENTS:+--n_events="$NEVENTS"}; then
     [ -s "$LARND" ] && echo "prc$prc task$k DONE -> $LARND" || { echo "!! prc$prc task$k: exit 0 but no $LARND"; rc_all=1; }
   else
